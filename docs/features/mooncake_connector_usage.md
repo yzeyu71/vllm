@@ -105,7 +105,7 @@ The prefiller and decoder can use different TP sizes, such as TP2 and TP4.
 - **mooncake_protocol**: Mooncake connector protocol. (default "rdma")
 - **device_name**: Comma-separated whitelist of RDMA devices (e.g. `"mlx5_0,mlx5_1"`) to restrict topology discovery to. Empty discovers every device. Useful on hosts exposing a mix of InfiniBand and RoCE ports, where both peers must settle on the same link layer.
 - **transfer_engine**: `"te"` (default) or `"tent"`, the Mooncake transfer engine that moves the KV blocks. `"te"` is Mooncake's Transfer Engine; `"tent"` is Transfer Engine NEXT. Left unset, `MC_USE_TENT` or `MC_USE_TEV1` selects `"tent"`; setting `"te"` while either variable is set is an error rather than a silent override. Both sides of a transfer must run the same engine.
-- **tent_config**: Optional object deep-merged into the TENT configuration vLLM generates. The generated keys cover `metadata_type`, `rpc_server_hostname`, the requested transport, the RDMA device whitelist and the metrics port; overrides replace them.
+- **tent_config**: Optional object deep-merged into the TENT configuration vLLM generates. The generated keys cover `metadata_type`, `rpc_server_hostname`, the requested transport, the RDMA device whitelist and the metrics port; overrides replace them. Setting `transports` selects the transports directly: every transport vLLM knows about starts disabled and the override enables the ones it names; `mooncake_protocol` is used only when `transports` is not set.
 - **transfer_timeout_s**: Seconds a `"tent"` transfer waits for the engine before giving up on it. (default 60) `0` waits forever, which leaves a sender pinned when a peer disappears mid-transfer. On expiry the backend reports the ranges that have not completed as failed.
 - **kv_lease_duration**: Seconds the prefiller holds a finished request's KV blocks before the decoder must renew them. (default unset)
     - Unset keeps the fixed `VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT`.
@@ -128,6 +128,7 @@ With `transfer_engine: "tent"`, vLLM submits the KV ranges of one request as one
 - The engine names its segment after the configured `rpc_server_hostname`; that name has to be the address peers reach this worker by.
 - TENT metrics are off by default because the connector passes no metrics port; set `tent_config: {"metrics": {"enabled": true, "http_port": 9100 + rank}}` to enable the engine's own HTTP metrics without colliding with other ranks on the host.
 - `mooncake_protocol` and `device_name` keep their meaning: the protocol selects the TENT transport, and the whitelist becomes `topology/rdma_whitelist`. With `rdma`, NVLink stays enabled next to it so same-host peers use it; sleep mode and `tcp` turn it off. Sleep mode also waits for [Mooncake #5886](https://github.com/kvcache-ai/Mooncake/pull/5886), which keeps the logical ranges of moved buffers.
+- Supplying `tent_config: {"transports": {...}}` replaces that selection: transports it does not name stay disabled, which also covers transports TENT enables by default for a given build. The override must enable at least one transport.
 
 ## Prometheus metrics
 

@@ -24,6 +24,9 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.factory impo
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent import (
     TentTransferBackend,
 )
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.tent_config import (
+    build_tent_config,
+)
 
 
 class OpCode(IntEnum):
@@ -506,6 +509,57 @@ def test_nvlink_follows_the_rdma_protocol(engine) -> None:
         enable_sleep_mode=True,
     )
     assert sleeping._engine.config["transports"]["nvlink"] == {"enable": False}
+
+
+def test_transport_overrides_disable_everything_not_listed() -> None:
+    config = build_tent_config(
+        hostname="127.0.0.1",
+        protocol="rdma",
+        device_name="",
+        overrides={"transports": {"memfabric": {"enable": True}}},
+    )
+    transports = config["transports"]
+    assert transports["memfabric"] == {"enable": True}
+    assert all(
+        settings["enable"] is False
+        for name, settings in transports.items()
+        if name != "memfabric"
+    )
+
+
+def test_transport_overrides_allow_a_protocol_tent_does_not_list() -> None:
+    config = build_tent_config(
+        hostname="127.0.0.1",
+        protocol="memfabric",
+        device_name="",
+        overrides={"transports": {"memfabric": {"enable": True}}},
+    )
+    assert config["transports"]["memfabric"] == {"enable": True}
+
+
+def test_transport_overrides_keep_the_rdma_whitelist() -> None:
+    config = build_tent_config(
+        hostname="127.0.0.1",
+        protocol="rdma",
+        device_name="eth0, eth1",
+        overrides={"transports": {"rdma": {"enable": True}}},
+    )
+    assert config["topology"] == {"rdma_whitelist": ["eth0", "eth1"]}
+
+
+def test_transport_overrides_must_enable_a_transport() -> None:
+    with pytest.raises(RuntimeError, match="enable at least one transport"):
+        build_tent_config(
+            hostname="127.0.0.1",
+            protocol="rdma",
+            device_name="",
+            overrides={"transports": {"rdma": {"enable": False}}},
+        )
+
+
+def test_unknown_protocol_without_transport_overrides_is_rejected() -> None:
+    with pytest.raises(RuntimeError, match="supports rdma and tcp"):
+        build_tent_config(hostname="127.0.0.1", protocol="memfabric", device_name="")
 
 
 def test_short_status_list_fails_every_range(monkeypatch) -> None:
