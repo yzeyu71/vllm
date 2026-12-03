@@ -2309,9 +2309,6 @@ class MooncakeConnectorWorker:
         packed_storage_to_region: dict[int, int] = {}
         packed_view_to_region: dict[tuple[int, int, int], int] = {}
         collapsed_views = 0
-        num_blocks = self.kv_cache_config.num_blocks * max(
-            self._physical_blocks_per_logical_kv_block, default=1
-        )
 
         for layer_name, cache in kv_caches.items():
             layer_index = extract_layer_index(layer_name)
@@ -2336,7 +2333,18 @@ class MooncakeConnectorWorker:
             is_mla_region = isinstance(
                 layer_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
             )
-            tensor_blocks = cache.shape[0] if cache.ndim > 1 else num_blocks
+            # The split count is per group: a flat buffer holds this group's own
+            # kernel blocks, not the largest split in the pool.
+            blocks_per_logical = (
+                self._physical_blocks_per_logical_kv_block[group_index]
+                if self._physical_blocks_per_logical_kv_block
+                else 1
+            )
+            tensor_blocks = (
+                cache.shape[0]
+                if cache.ndim > 1
+                else self.kv_cache_config.num_blocks * blocks_per_logical
+            )
             if cache.ndim == 1:
                 # A flat buffer is block-major only when it is an integral run
                 # of this layer's pages. NIXL uses the same remainder check.
@@ -2440,9 +2448,6 @@ class MooncakeConnectorWorker:
                 region_base_addresses.append(base_addr)
 
                 if isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
-                    blocks_per_logical = self._physical_blocks_per_logical_kv_block[
-                        group_index
-                    ]
                     assert layer_spec.page_size_bytes % blocks_per_logical == 0
                     kv_block_len = layer_spec.page_size_bytes // blocks_per_logical
                 elif isinstance(layer_spec, MambaSpec) and block_is_contiguous:
