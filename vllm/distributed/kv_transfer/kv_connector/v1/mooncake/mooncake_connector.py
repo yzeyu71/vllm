@@ -1596,8 +1596,8 @@ class MooncakeConnectorWorker:
             logger.info_once(
                 "Splitting logical blocks into physical kernel blocks: "
                 "logical block sizes %s, physical kernel block sizes %s.",
-                logical_block_sizes,
-                kernel_block_sizes,
+                str(logical_block_sizes),
+                str(kernel_block_sizes),
             )
 
     def __del__(self):
