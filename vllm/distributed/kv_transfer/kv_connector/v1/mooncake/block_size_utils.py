@@ -23,6 +23,35 @@ from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.kv_cache_interface import AttentionSpec, KVCacheConfig
 
 
+def _group_specs(group: Any) -> dict[str, Any]:
+    """Per-layer KV cache specs of one transfer group.
+
+    Newer vLLM keeps them in ``group.kv_cache_specs``; v0.34 carries a single
+    ``group.kv_cache_spec`` shared by every layer of the group.
+    """
+    specs = getattr(group, "kv_cache_specs", None)
+    if specs is not None:
+        return specs
+    spec = group.kv_cache_spec
+    inner = getattr(spec, "kv_cache_specs", None)
+    if inner is not None:
+        return inner
+    return {name: spec for name in group.layer_names}
+
+
+def _group_block_size(group: Any) -> int:
+    """Logical block size of one transfer group."""
+    block_size = getattr(group, "block_size", None)
+    if block_size is not None:
+        return block_size
+    return group.kv_cache_spec.block_size
+
+
+def get_transfer_group_block_sizes(kv_cache_config: KVCacheConfig) -> list[int]:
+    """Logical block size of every transfer group, in `transfer_groups` order."""
+    return [_group_block_size(group) for group in kv_cache_config.transfer_groups]
+
+
 def get_transfer_group_kernel_block_sizes(
     vllm_config: VllmConfig,
     kv_cache_config: KVCacheConfig,
@@ -43,15 +72,17 @@ def get_transfer_group_kernel_block_sizes(
     layer_type = cast(type[Any], AttentionLayerBase)
     kernel_block_sizes: list[int] = []
     for group in kv_cache_config.transfer_groups:
-        if not group.kv_cache_specs:
+        block_size = _group_block_size(group)
+        specs = _group_specs(group)
+        if not specs:
             # A pipeline stage that owns none of the group's layers.
-            kernel_block_sizes.append(group.block_size)
+            kernel_block_sizes.append(block_size)
             continue
         # All layers of a group hold the same kind of cache; pick any.
-        spec = next(iter(group.kv_cache_specs.values()))
+        spec = next(iter(specs.values()))
         if not isinstance(spec, AttentionSpec) or not spec.has_layer_views:
             # Mamba state and other caches are laid out by the spec itself.
-            kernel_block_sizes.append(group.block_size)
+            kernel_block_sizes.append(block_size)
             continue
         # Block-outermost packing puts other layers' pages between the blocks,
         # so they are never split group-wide.
@@ -60,7 +91,7 @@ def get_transfer_group_kernel_block_sizes(
             for tensor in kv_cache_config.kv_cache_tensors
             if not set(tensor.layers).isdisjoint(group.layer_names)
         ):
-            kernel_block_sizes.append(group.block_size)
+            kernel_block_sizes.append(block_size)
             continue
 
         # One entry per attention group the model runner builds: layers sharing
@@ -70,7 +101,7 @@ def get_transfer_group_kernel_block_sizes(
         ] = {}
         layers = get_layers_from_vllm_config(vllm_config, layer_type, group.layer_names)
         for layer_name, layer in layers.items():
-            layer_spec = group.kv_cache_specs[layer_name]
+            layer_spec = specs[layer_name]
             key = (
                 layer.get_attn_backend(),
                 layer_spec if isinstance(layer_spec, AttentionSpec) else None,
@@ -83,17 +114,15 @@ def get_transfer_group_kernel_block_sizes(
             # so the group still resolves to a supported kernel block size.
             fallback = get_current_attn_backends(vllm_config, group.layer_names)
             if not fallback:
-                kernel_block_sizes.append(group.block_size)
+                kernel_block_sizes.append(block_size)
                 continue
             kernel_block_sizes.append(
-                select_common_block_size(
-                    group.block_size, fallback, [None] * len(fallback)
-                )
+                select_common_block_size(block_size, fallback, [None] * len(fallback))
             )
             continue
         kernel_block_sizes.append(
             select_common_block_size(
-                group.block_size,
+                block_size,
                 [backend for backend, _, _ in pairs],
                 [layer_spec for _, layer_spec, _ in pairs],
             )
@@ -121,7 +150,7 @@ def check_compressed_kernel_split_per_group(
             f"{len(kernel_block_sizes)} for {len(groups)} groups."
         )
     for group, kernel_block_size in zip(groups, kernel_block_sizes, strict=True):
-        for spec in group.kv_cache_specs.values():
+        for spec in _group_specs(group).values():
             if (
                 isinstance(spec, AttentionSpec)
                 and spec.tokens_per_state > 1

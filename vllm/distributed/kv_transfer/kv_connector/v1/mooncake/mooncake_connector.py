@@ -45,6 +45,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.metrics import (
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.block_size_utils import (
     check_compressed_kernel_split_per_group,
+    get_transfer_group_block_sizes,
     get_transfer_group_kernel_block_sizes,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import (
@@ -1578,9 +1579,7 @@ class MooncakeConnectorWorker:
         check_compressed_kernel_split_per_group(
             self.vllm_config, self.kv_cache_config, kernel_block_sizes
         )
-        logical_block_sizes = [
-            group.block_size for group in self.kv_cache_config.transfer_groups
-        ]
+        logical_block_sizes = get_transfer_group_block_sizes(self.kv_cache_config)
         ratios: list[int] = []
         for logical, kernel in zip(
             logical_block_sizes, kernel_block_sizes, strict=True
