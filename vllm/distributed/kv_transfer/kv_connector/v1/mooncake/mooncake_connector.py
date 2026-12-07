@@ -1391,10 +1391,12 @@ class MooncakeConnectorWorker:
         self.device_id = torch.accelerator.current_device_index()
         current_platform.set_device(self.device_id)
 
-        self.engine = TransferEngine()
         self.hostname = get_ip()
 
         assert (kv_transfer_config := vllm_config.kv_transfer_config)
+        extra_config = kv_transfer_config.kv_connector_extra_config or {}
+        self._transfer_engine = extra_config.get("transfer_engine", "te")
+        self.engine = None if self._transfer_engine == "tent" else TransferEngine()
         self.is_kv_producer: bool = kv_transfer_config.kv_role == "kv_producer"
         self.is_kv_consumer: bool = kv_transfer_config.kv_role == "kv_consumer"
         self.num_sender_workers = kv_transfer_config.kv_connector_extra_config.get(
@@ -1404,20 +1406,36 @@ class MooncakeConnectorWorker:
         # Tasks can await async events, so a surplus (2x is a robust heuristic)
         # prevents workers from idling.
         self.num_sender_tasks = self.num_sender_workers * 2
-        protocol = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
-            "mooncake_protocol", "rdma"
-        )
-        device_name = kv_transfer_config.kv_connector_extra_config.get(  # type: ignore[union-attr]
-            "device_name", ""
-        )
-        logger.info(
-            "The Mooncake Transfer Engine is using %s as its protocol.", protocol
-        )
-        ret_value = self.engine.initialize(
-            self.hostname, "P2PHANDSHAKE", protocol, device_name
-        )
-        if ret_value != 0:
-            raise RuntimeError("Mooncake Transfer Engine initialization failed.")
+        protocol = extra_config.get("mooncake_protocol", "rdma")
+        device_name = extra_config.get("device_name", "")
+        if self._transfer_engine == "tent":
+            from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.transfer.legacy_shim import (  # noqa: E501
+                TentEngineShim,
+            )
+
+            self.engine = TentEngineShim(
+                hostname=self.hostname,
+                protocol=protocol,
+                device_name=device_name,
+                enable_sleep_mode=bool(
+                    getattr(vllm_config.cache_config, "enable_sleep_mode", False)
+                ),
+                overrides=extra_config.get("tent_config"),
+            )
+            logger.info(
+                "The Mooncake connector is using the TENT transfer engine with "
+                "protocol %s.",
+                protocol,
+            )
+        else:
+            logger.info(
+                "The Mooncake Transfer Engine is using %s as its protocol.", protocol
+            )
+            ret_value = self.engine.initialize(
+                self.hostname, "P2PHANDSHAKE", protocol, device_name
+            )
+            if ret_value != 0:
+                raise RuntimeError("Mooncake Transfer Engine initialization failed.")
 
         self.rpc_port = self.engine.get_rpc_port()
 
