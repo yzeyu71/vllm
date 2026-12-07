@@ -3,10 +3,10 @@
 """KV cache layout hooks used when registering Mooncake transfer regions.
 
 The connector has to turn one layer's KV cache into the set of tensors whose
-storages it pins. CUDA hands over a single packed tensor per layer, while other
-platforms may keep K and V in separate tensors. This module keeps that
-difference out of the connector: a platform returns a layout implementation,
-and the connector walks whatever tensors it yields.
+storages it pins. Some caches expose a single packed tensor per layer, others
+keep the components in separate tensors. This module keeps that difference out
+of the connector: a platform returns a layout implementation, and the connector
+walks whatever tensors it yields.
 """
 
 from collections.abc import Iterable
@@ -30,8 +30,8 @@ class KVCacheLayout(Protocol):
         """
 
 
-class DefaultKVCacheLayout:
-    """Caches that carry one packed tensor per layer, as on CUDA."""
+class PackedKVCacheLayout:
+    """Caches that carry one packed tensor per layer."""
 
     def iter_layer_tensors(self, layer_name: str, cache: Any) -> Iterable[torch.Tensor]:
         return (cache,)
@@ -40,8 +40,8 @@ class DefaultKVCacheLayout:
         return None
 
 
-class SplitKVCacheLayout:
-    """Caches that keep K and V in separate tensors, as on Ascend."""
+class SeparateKVCacheLayout:
+    """Caches that keep the components in separate tensors."""
 
     def iter_layer_tensors(self, layer_name: str, cache: Any) -> Iterable[torch.Tensor]:
         if isinstance(cache, (tuple, list)):
@@ -60,5 +60,5 @@ def get_kv_cache_layout() -> KVCacheLayout:
     if callable(hook):
         return hook()
     if getattr(current_platform, "device_type", "") == "npu":
-        return SplitKVCacheLayout()
-    return DefaultKVCacheLayout()
+        return SeparateKVCacheLayout()
+    return PackedKVCacheLayout()
