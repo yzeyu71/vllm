@@ -2328,164 +2328,179 @@ class MooncakeConnectorWorker:
         packed_view_to_region: dict[tuple[int, int, int], int] = {}
         collapsed_views = 0
 
-        for layer_name, cache in kv_caches.items():
-            layer_index = extract_layer_index(layer_name)
-            layer_spec = self._layer_specs.get(layer_name)
-            if layer_spec is None:
-                logger.debug(
-                    "Skipping layer %s because no KV cache spec is present.",
-                    layer_name,
-                )
-                continue
-            # One raw page tensor per layer; for Mamba that page holds all the
-            # recurrent states, unpacked only when binding the cache for execution.
-            self._log_debug_cache_registration(layer_name, cache)
-            group_index = self.kv_cache_config.transfer_group_index_by_layer[layer_name]
-            storage = cache.untyped_storage()
-            storage_addr = storage.data_ptr()
-            if storage_addr not in seen_storage_ptrs:
-                seen_storage_ptrs.add(storage_addr)
-                kv_data_ptrs.append(storage_addr)
-                kv_data_lens.append(storage.nbytes())
+        from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import (
+            kv_cache_layout,
+        )
 
-            is_mla_region = isinstance(
-                layer_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
-            )
-            # The split count is per group: a flat buffer holds this group's own
-            # kernel blocks, not the largest split in the pool.
-            blocks_per_logical = (
-                self._physical_blocks_per_logical_kv_block[group_index]
-                if self._physical_blocks_per_logical_kv_block
-                else 1
-            )
-            tensor_blocks = (
-                cache.shape[0]
-                if cache.ndim > 1
-                else self.kv_cache_config.num_blocks * blocks_per_logical
-            )
-            if cache.ndim == 1:
-                # A flat buffer is block-major only when it is an integral run
-                # of this layer's pages. NIXL uses the same remainder check.
-                hnc_contiguous = False
-                page = (
-                    layer_spec.page_size_bytes
-                    if isinstance(layer_spec, AttentionSpec)
-                    else 0
-                )
-                remainder = (
-                    storage.nbytes() - tensor_blocks * page
-                    if tensor_blocks > 0 and page > 0
-                    else -1
-                )
-                if 0 <= remainder < page:
-                    block_stride = page
-                    storage_is_block_major = True
-                else:
-                    block_stride = 0
-                    storage_is_block_major = False
-            else:
-                block_stride = cache.stride(0) * cache.element_size()
-                storage_is_block_major = (
-                    tensor_blocks > 0
-                    and tensor_blocks * block_stride == storage.nbytes()
-                )
-                hnc_contiguous = (
-                    cache.ndim == 4
-                    and cache.stride(2) == cache.shape[3]
-                    and cache.stride(1) == cache.shape[2] * cache.shape[3]
-                )
-            # Follow NIXL packed pages. Page-contiguous slices stay per layer so
-            # hetero PP can align by name (#56033). A non-contiguous row cannot
-            # name a sub-span, so it is one region anchored at the allocation.
-            use_packed_row = (
-                not isinstance(layer_spec, (MambaSpec, CircularBufferSpec))
-                and storage_is_block_major
-                and block_stride > 0
-                and (is_mla_region or not hnc_contiguous)
-            )
-            if use_packed_row:
-                page_contiguous = (
-                    cache.ndim > 1
-                    and cache[0].is_contiguous()
-                    and 0 < cache[0].nbytes <= block_stride
-                )
-                if page_contiguous:
-                    view_addr = cache.data_ptr()
-                    kv_block_len = cache[0].nbytes
-                else:
-                    # NIXL branch B: length is the row, base is the allocation.
-                    view_addr = storage_addr
-                    kv_block_len = block_stride
-                    self.opaque_packed_storages.add(storage_addr)
-                # Same PP on both sides still aligns by the first layer name.
-                # A remote PP mismatch is rejected at send time, once the
-                # peer's PP size is known.
-                dedupe_key = (view_addr, block_stride, kv_block_len)
-                region_idx = packed_view_to_region.get(dedupe_key)
-                if region_idx is not None:
-                    collapsed_views += 1
-                    # -1 means these groups share the view. Flatten only them.
-                    groups = list(self.region_shared_groups[region_idx])
-                    if group_index not in groups:
-                        groups.append(group_index)
-                        self.region_shared_groups[region_idx] = tuple(groups)
-                    if len(self.region_shared_groups[region_idx]) > 1:
-                        self.registered_group_indices[region_idx] = (
-                            _SHARED_REGION_GROUP_ID
-                        )
-                    continue
-                if not page_contiguous:
-                    self.opaque_packed_storages.add(storage_addr)
-                if storage_addr not in packed_storage_to_region:
-                    packed_storage_to_region[storage_addr] = len(region_base_addresses)
-                packed_view_to_region[dedupe_key] = len(region_base_addresses)
-                region_base_addresses.append(view_addr)
-                self.block_len_per_layer.append(block_stride)
-                self.kv_block_len_per_layer.append(kv_block_len)
-                self.registered_layer_names.append(layer_name)
-                self.registered_layer_indices.append(layer_index)
-                self.registered_group_indices.append(group_index)
-                self.region_shared_groups.append((group_index,))
-                self.region_row_offsets.append(view_addr - storage_addr)
-                continue
-
-            block_is_contiguous = is_non_overlapping_and_dense(cache[0])
-            if not block_is_contiguous:
-                # Non-block-compact layouts scatter a block across per-head
-                # regions; each region's blocks are contiguous.
-                region_caches = [cache[:, head] for head in range(cache.shape[1])]
-                assert all(
-                    is_non_overlapping_and_dense(region[0]) for region in region_caches
-                )
-            else:
-                region_caches = [cache]
-
-            for region_cache in region_caches:
-                base_addr = region_cache.data_ptr()
-                block_len = region_cache.stride(0) * region_cache.element_size()
-                region_base_addresses.append(base_addr)
-
-                if isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
-                    assert layer_spec.page_size_bytes % blocks_per_logical == 0
-                    kv_block_len = layer_spec.page_size_bytes // blocks_per_logical
-                elif isinstance(layer_spec, MambaSpec) and block_is_contiguous:
-                    kv_block_len = layer_spec.page_size_bytes
-                else:
-                    kv_block_len = block_len
-                if kv_block_len > block_len:
-                    raise RuntimeError(
-                        "Mooncake transfer length exceeds physical block stride "
-                        f"for {layer_name}: kv_block_len={kv_block_len}, "
-                        f"block_len={block_len}."
+        layout = kv_cache_layout.get_kv_cache_layout()
+        for layer_name, layer_cache in kv_caches.items():
+            caches = layout.iter_layer_tensors(layer_name, layer_cache)
+            for cache in caches:
+                layer_index = extract_layer_index(layer_name)
+                layer_spec = self._layer_specs.get(layer_name)
+                if layer_spec is None:
+                    logger.debug(
+                        "Skipping layer %s because no KV cache spec is present.",
+                        layer_name,
                     )
-                self.block_len_per_layer.append(block_len)
-                self.kv_block_len_per_layer.append(kv_block_len)
-                self.registered_layer_names.append(layer_name)
-                self.registered_layer_indices.append(layer_index)
-                self.registered_group_indices.append(group_index)
-                self.region_shared_groups.append((group_index,))
-                # Not a view into a shared packed row, so do not promote it.
-                self.region_row_offsets.append(-1)
+                    continue
+                # One raw page tensor per layer; for Mamba that page holds all the
+                # recurrent states, unpacked only when binding the cache for execution.
+                self._log_debug_cache_registration(layer_name, cache)
+                group_index = self.kv_cache_config.transfer_group_index_by_layer[
+                    layer_name
+                ]
+                storage = cache.untyped_storage()
+                explicit_block_len = layout.block_length(layer_spec, cache)
+                storage_addr = storage.data_ptr()
+                if storage_addr not in seen_storage_ptrs:
+                    seen_storage_ptrs.add(storage_addr)
+                    kv_data_ptrs.append(storage_addr)
+                    kv_data_lens.append(storage.nbytes())
+
+                is_mla_region = isinstance(
+                    layer_spec, (MLAAttentionSpec, SlidingWindowMLASpec)
+                )
+                # The split count is per group: a flat buffer holds this group's own
+                # kernel blocks, not the largest split in the pool.
+                blocks_per_logical = (
+                    self._physical_blocks_per_logical_kv_block[group_index]
+                    if self._physical_blocks_per_logical_kv_block
+                    else 1
+                )
+                tensor_blocks = (
+                    cache.shape[0]
+                    if cache.ndim > 1
+                    else self.kv_cache_config.num_blocks * blocks_per_logical
+                )
+                if cache.ndim == 1:
+                    # A flat buffer is block-major only when it is an integral run
+                    # of this layer's pages. NIXL uses the same remainder check.
+                    hnc_contiguous = False
+                    page = (
+                        layer_spec.page_size_bytes
+                        if isinstance(layer_spec, AttentionSpec)
+                        else 0
+                    )
+                    remainder = (
+                        storage.nbytes() - tensor_blocks * page
+                        if tensor_blocks > 0 and page > 0
+                        else -1
+                    )
+                    if 0 <= remainder < page:
+                        block_stride = page
+                        storage_is_block_major = True
+                    else:
+                        block_stride = 0
+                        storage_is_block_major = False
+                else:
+                    block_stride = cache.stride(0) * cache.element_size()
+                    storage_is_block_major = (
+                        tensor_blocks > 0
+                        and tensor_blocks * block_stride == storage.nbytes()
+                    )
+                    hnc_contiguous = (
+                        cache.ndim == 4
+                        and cache.stride(2) == cache.shape[3]
+                        and cache.stride(1) == cache.shape[2] * cache.shape[3]
+                    )
+                # Follow NIXL packed pages. Page-contiguous slices stay per layer so
+                # hetero PP can align by name (#56033). A non-contiguous row cannot
+                # name a sub-span, so it is one region anchored at the allocation.
+                use_packed_row = (
+                    not isinstance(layer_spec, (MambaSpec, CircularBufferSpec))
+                    and storage_is_block_major
+                    and block_stride > 0
+                    and (is_mla_region or not hnc_contiguous)
+                )
+                if use_packed_row:
+                    page_contiguous = (
+                        cache.ndim > 1
+                        and cache[0].is_contiguous()
+                        and 0 < cache[0].nbytes <= block_stride
+                    )
+                    if page_contiguous:
+                        view_addr = cache.data_ptr()
+                        kv_block_len = cache[0].nbytes
+                    else:
+                        # NIXL branch B: length is the row, base is the allocation.
+                        view_addr = storage_addr
+                        kv_block_len = block_stride
+                        self.opaque_packed_storages.add(storage_addr)
+                    # Same PP on both sides still aligns by the first layer name.
+                    # A remote PP mismatch is rejected at send time, once the
+                    # peer's PP size is known.
+                    dedupe_key = (view_addr, block_stride, kv_block_len)
+                    region_idx = packed_view_to_region.get(dedupe_key)
+                    if region_idx is not None:
+                        collapsed_views += 1
+                        # -1 means these groups share the view. Flatten only them.
+                        groups = list(self.region_shared_groups[region_idx])
+                        if group_index not in groups:
+                            groups.append(group_index)
+                            self.region_shared_groups[region_idx] = tuple(groups)
+                        if len(self.region_shared_groups[region_idx]) > 1:
+                            self.registered_group_indices[region_idx] = (
+                                _SHARED_REGION_GROUP_ID
+                            )
+                        continue
+                    if not page_contiguous:
+                        self.opaque_packed_storages.add(storage_addr)
+                    if storage_addr not in packed_storage_to_region:
+                        packed_storage_to_region[storage_addr] = len(
+                            region_base_addresses
+                        )
+                    packed_view_to_region[dedupe_key] = len(region_base_addresses)
+                    region_base_addresses.append(view_addr)
+                    self.block_len_per_layer.append(block_stride)
+                    self.kv_block_len_per_layer.append(kv_block_len)
+                    self.registered_layer_names.append(layer_name)
+                    self.registered_layer_indices.append(layer_index)
+                    self.registered_group_indices.append(group_index)
+                    self.region_shared_groups.append((group_index,))
+                    self.region_row_offsets.append(view_addr - storage_addr)
+                    continue
+
+                block_is_contiguous = is_non_overlapping_and_dense(cache[0])
+                if not block_is_contiguous:
+                    # Non-block-compact layouts scatter a block across per-head
+                    # regions; each region's blocks are contiguous.
+                    region_caches = [cache[:, head] for head in range(cache.shape[1])]
+                    assert all(
+                        is_non_overlapping_and_dense(region[0])
+                        for region in region_caches
+                    )
+                else:
+                    region_caches = [cache]
+
+                for region_cache in region_caches:
+                    base_addr = region_cache.data_ptr()
+                    block_len = region_cache.stride(0) * region_cache.element_size()
+                    region_base_addresses.append(base_addr)
+
+                    if explicit_block_len is not None:
+                        kv_block_len = explicit_block_len
+                    elif isinstance(layer_spec, AttentionSpec) and block_is_contiguous:
+                        assert layer_spec.page_size_bytes % blocks_per_logical == 0
+                        kv_block_len = layer_spec.page_size_bytes // blocks_per_logical
+                    elif isinstance(layer_spec, MambaSpec) and block_is_contiguous:
+                        kv_block_len = layer_spec.page_size_bytes
+                    else:
+                        kv_block_len = block_len
+                    if kv_block_len > block_len:
+                        raise RuntimeError(
+                            "Mooncake transfer length exceeds physical block stride "
+                            f"for {layer_name}: kv_block_len={kv_block_len}, "
+                            f"block_len={block_len}."
+                        )
+                    self.block_len_per_layer.append(block_len)
+                    self.kv_block_len_per_layer.append(kv_block_len)
+                    self.registered_layer_names.append(layer_name)
+                    self.registered_layer_indices.append(layer_index)
+                    self.registered_group_indices.append(group_index)
+                    self.region_shared_groups.append((group_index,))
+                    # Not a view into a shared packed row, so do not promote it.
+                    self.region_row_offsets.append(-1)
 
         self.kv_caches_base_addr = region_base_addresses
         self.seen_base_addresses = kv_data_ptrs
